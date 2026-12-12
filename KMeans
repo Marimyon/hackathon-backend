@@ -1,0 +1,229 @@
+from typing import List, Optional
+import numpy as np
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sklearn.cluster import KMeans
+from sklearn.ensemble import RandomForestClassifier
+
+app = FastAPI(title="Flea ML API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # 本番環境ではフロントエンドのURLに限定してください
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- インメモリデータストア（簡易DB） ---
+users_db: List[dict] = []
+orders_db: List[dict] = []
+items_db: List[dict] = [
+    {
+        "id": "1",
+        "title": "ノイズキャンセリング ヘッドホン 黒",
+        "price": 9800,
+        "condition": "目立った傷や汚れなし",
+        "category": "家電",
+        "description": "通勤用に数回使用したワイヤレスヘッドホンです。",
+        "imageUrl": "https://placehold.co/400x400/png?text=Headphones",
+        "cluster_id": 0,
+        "sold": False,
+    },
+    {
+        "id": "2",
+        "title": "デニムジャケット オーバーサイズ M",
+        "price": 3400,
+        "condition": "やや傷や汚れあり",
+        "category": "ファッション",
+        "description": "春先にぴったりの定番デニムジャケット。",
+        "imageUrl": "https://placehold.co/400x400/png?text=Jacket",
+        "cluster_id": 0,
+        "sold": False,
+    },
+    {
+        "id": "3",
+        "title": "UIデザイン入門 書籍セット",
+        "price": 2200,
+        "condition": "新品・未使用",
+        "category": "本・雑誌",
+        "description": "基礎から学べるUI/UXデザイン書籍2冊セット。",
+        "imageUrl": "https://placehold.co/400x400/png?text=Books",
+        "cluster_id": 0,
+        "sold": False,
+    },
+]
+
+CATEGORIES = ["家電", "ファッション", "本・雑誌", "その他"]
+CONDITIONS = ["新品・未使用", "目立った傷や汚れなし", "やや傷や汚れあり"]
+
+
+def encode_item(item: dict) -> List[float]:
+    cat_idx = CATEGORIES.index(item["category"]) if item["category"] in CATEGORIES else 3
+    cond_idx = CONDITIONS.index(item["condition"]) if item["condition"] in CONDITIONS else 1
+    log_price = float(np.log1p(max(item["price"], 1)))
+    return [log_price, float(cat_idx), float(cond_idx)]
+
+
+# --- 教師なし学習：KMeansによる商品クラスタリング ---
+def run_clustering():
+    if len(items_db) < 2:
+        for it in items_db:
+            it["cluster_id"] = 0
+        return
+    X = np.array([encode_item(it) for it in items_db])
+    n_clusters = min(3, len(items_db))
+    model = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    labels = model.fit_predict(X)
+    for it, label in zip(items_db, labels):
+        it["cluster_id"] = int(label)
+
+
+# --- 教師あり学習：RandomForestによる関連商品予測 ---
+def train_and_predict_related(target_item: dict, candidates: List[dict]) -> List[dict]:
+    if not candidates:
+        return []
+
+    # 学習用ペア（[基準商品の特徴 + 候補商品の特徴], 関連ラベル1/0）を作成
+    X_train = []
+    y_train = []
+
+    # 既存の注文履歴から「同一ユーザーが購入したペア」を正例(1)として追加
+    user_purchases = {}
+    for o in orders_db:
+        user_purchases.setdefault(o["user_id"], []).append(o["item_id"])
+
+    purchased_pairs = set()
+    for uid, bought_ids in user_purchases.items():
+        for i in range(len(bought_ids)):
+            for j in range(len(bought_ids)):
+                if i != j:
+                    purchased_pairs.add((bought_ids[i], bought_ids[j]))
+
+    item_map = {it["id"]: it for it in items_db}
+    for a in items_db:
+        for b in items_db:
+            if a["id"] == b["id"]:
+                continue
+            feat = encode_item(a) + encode_item(b)
+            same_cat = 1 if a["category"] == b["category"] else 0
+            same_cluster = 1 if a["cluster_id"] == b["cluster_id"] else 0
+            in_orders = 1 if (a["id"], b["id"]) in purchased_pairs else 0
+            label = 1 if (in_orders or (same_cat and same_cluster)) else 0
+            X_train.append(feat)
+            y_train.append(label)
+
+    # クラスが1種類しかない場合の安全策
+    if len(set(y_train)) < 2:
+        # 同じカテゴリ・近い価格順で返す
+        return sorted(
+            candidates,
+            key=lambda c: (
+                0 if c["category"] == target_item["category"] else 1,
+                abs(c["price"] - target_item["price"]),
+            ),
+        )[:3]
+
+    clf = RandomForestClassifier(n_estimators=50, random_state=42)
+    clf.fit(np.array(X_train), np.array(y_train))
+
+    X_test = np.array([encode_item(target_item) + encode_item(c) for c in candidates])
+    probs = clf.predict_proba(X_test)[:, 1]
+
+    scored = []
+    for c, p in zip(candidates, probs):
+        scored.append({**c, "score": round(float(p), 3)})
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored[:3]
+
+
+run_clustering()
+
+
+# --- リクエストモデル ---
+class AuthRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ItemCreateRequest(BaseModel):
+    title: str
+    price: int
+    category: str
+    condition: str = "目立った傷や汚れなし"
+    description: str = ""
+
+
+class OrderCreateRequest(BaseModel):
+    user_id: int
+    item_id: str
+
+
+# --- エンドポイント ---
+@app.post("/register")
+def register(req: AuthRequest):
+    if any(u["email"] == req.email for u in users_db):
+        raise HTTPException(status_code=400, detail="このメールアドレスは既に登録されています")
+    user = {"id": len(users_db) + 1, "email": req.email, "password": req.password}
+    users_db.append(user)
+    return {"id": user["id"], "email": user["email"]}
+
+
+@app.post("/login")
+def login(req: AuthRequest):
+    for u in users_db:
+        if u["email"] == req.email and u["password"] == req.password:
+            return {"id": u["id"], "email": u["email"]}
+    raise HTTPException(status_code=401, detail="メールアドレスまたはパスワードが正しくありません")
+
+
+@app.get("/items")
+def get_items():
+    return items_db
+
+
+@app.post("/items")
+def create_item(req: ItemCreateRequest):
+    cat = req.category if req.category in CATEGORIES else "その他"
+    cond = req.condition if req.condition in CONDITIONS else "目立った傷や汚れなし"
+    new_item = {
+        "id": str(len(items_db) + 100),
+        "title": req.title.strip(),
+        "price": req.price,
+        "condition": cond,
+        "category": cat,
+        "description": req.description.strip(),
+        "imageUrl": f"https://placehold.co/400x400/png?text={cat}",
+        "cluster_id": 0,
+        "sold": False,
+    }
+    items_db.insert(0, new_item)
+    run_clustering()
+    return next(it for it in items_db if it["id"] == new_item["id"])
+
+
+@app.post("/orders")
+def create_order(req: OrderCreateRequest):
+    if not any(u["id"] == req.user_id for u in users_db):
+        raise HTTPException(status_code=404, detail="ユーザーが見つかりません")
+    target = next((it for it in items_db if it["id"] == req.item_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="商品が見つかりません")
+    if target["sold"]:
+        raise HTTPException(status_code=400, detail="この商品は売り切れです")
+
+    target["sold"] = True
+    order = {"id": len(orders_db) + 1, "user_id": req.user_id, "item_id": req.item_id}
+    orders_db.append(order)
+    return {"message": "購入が完了しました", "order": order, "item": target}
+
+
+@app.get("/items/{item_id}/recommendations")
+def get_recommendations(item_id: str):
+    target = next((it for it in items_db if it["id"] == item_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="商品が見つかりません")
+    candidates = [it for it in items_db if it["id"] != item_id and not it["sold"]]
+    return train_and_predict_related(target, candidates)
